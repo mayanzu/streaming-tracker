@@ -3885,7 +3885,7 @@ const THEME_SKINS = {
 };
 
 function applyTheme(theme, { persist = true } = {}) {
-    const skin = THEME_SKINS[theme] ? theme : 'warm';
+    const skin = THEME_SKINS[theme] ? theme : 'light';
     document.documentElement.dataset.theme = skin;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', THEME_SKINS[skin].color);
@@ -3913,7 +3913,7 @@ function setupThemeMenu() {
     const menu = document.getElementById('theme-menu');
     if (!button || !menu) return;
     // 与 <head> 内联脚本已套用的主题对齐（不重复写存储）
-    applyTheme(document.documentElement.dataset.theme || 'warm', { persist: false });
+    applyTheme(document.documentElement.dataset.theme || 'light', { persist: false });
 
     button.addEventListener('click', event => {
         event.stopPropagation();
