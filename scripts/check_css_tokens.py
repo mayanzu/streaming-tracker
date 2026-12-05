@@ -22,6 +22,9 @@ CSS_FILE = BASE_DIR / "static" / "css" / "style.css"
 BASELINE_FILE = Path(__file__).resolve().parent / "css_token_baseline.json"
 
 ROOT_BLOCK_RE = re.compile(r":root\s*\{[^}]*\}", re.DOTALL)
+# 主题令牌块（[data-theme="..."] / [data-theme="..."][data-mode="..."]）与 :root 同等合法：
+# 它们只声明令牌、不直接给元素上色，因此不计入"裸值"统计。
+THEME_BLOCK_RE = re.compile(r"\[data-theme[^\]]*\]\s*\{[^}]*\}", re.DOTALL)
 HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 RGBA_RE = re.compile(r"rgba\(")
 FONT_SIZE_RE = re.compile(r"font-size\s*:\s*([^;]+);")
@@ -31,7 +34,7 @@ IMPORTANT_RE = re.compile(r"!important")
 
 
 def _outside_root(css_text):
-    return ROOT_BLOCK_RE.sub("", css_text)
+    return THEME_BLOCK_RE.sub("", ROOT_BLOCK_RE.sub("", css_text))
 
 
 def _raw_value_count(pattern, css_text):

@@ -33,6 +33,9 @@ const OPTIONAL_SHELL_ASSETS = [
     '/static/icon.svg',
     '/static/icon-192.png',
     '/static/icon-512.png',
+    /* 字体走可选列表：缺失只影响排版不影响功能，不该阻止外壳提交。
+     * 放进缓存后离线也能拿到 Geist，否则会退回系统字体。 */
+    '/static/fonts/Geist-Variable.woff2',
 ];
 
 /* 当前外壳是否完整：核心资源都能从 SHELL_CACHE 取出才算可提交 */

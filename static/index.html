@@ -8,12 +8,28 @@
     <title>片流 · 高分流媒体片单</title>
     <link rel="preconnect" href="https://image.tmdb.org" crossorigin>
     <link rel="dns-prefetch" href="https://image.tmdb.org">
+    <link rel="preload" as="font" type="font/woff2" href="/static/fonts/Geist-Variable.woff2" crossorigin>
     <link rel="preload" as="style" href="/static/css/style.css?v=ac91841">
     <link rel="preload" as="script" href="/static/js/app.js?v=ac91841">
     <link rel="stylesheet" href="/static/css/style.css?v=ac91841">
     <link rel="manifest" href="/static/manifest.json">
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+    <script>
+        /* 主题必须在首帧前套用，否则会闪一下默认暖夜再跳到用户选的主题。
+         * 放在 <head> 且同步执行；读取失败（隐私模式等）静默回落到默认。 */
+        (function () {
+            var THEME_COLORS = { warm: '#0f1013', light: '#f6f4f0', ocean: '#0b1017' };
+            var theme = 'warm';
+            try {
+                var saved = localStorage.getItem('theme_skin');
+                if (saved === 'warm' || saved === 'light' || saved === 'ocean') theme = saved;
+            } catch (e) { /* 存储不可用则用默认 */ }
+            document.documentElement.dataset.theme = theme;
+            var meta = document.querySelector('meta[name="theme-color"]');
+            if (meta && THEME_COLORS[theme]) meta.setAttribute('content', THEME_COLORS[theme]);
+        })();
+    </script>
 </head>
 <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -50,6 +66,29 @@
                     <span class="filter-toggle-summary" id="filter-summary"></span>
                     <svg class="filter-toggle-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5l3 3 3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </button>
+                <div class="theme-menu-wrap">
+                    <button id="theme-menu-btn" class="sync-button theme-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu" aria-label="切换主题皮肤" title="切换主题皮肤">
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.2"/><path d="M12 3.8v16.4" /><path d="M12 3.8a8.2 8.2 0 0 1 0 16.4z" fill="currentColor" stroke="none"/></svg>
+                        <span class="theme-trigger-label" id="theme-current-label">暖夜</span>
+                    </button>
+                    <div class="header-menu theme-menu hidden" id="theme-menu" role="menu" aria-label="主题皮肤">
+                        <button type="button" class="header-menu-item" role="menuitemradio" data-theme-option="warm" aria-checked="true">
+                            <span class="theme-swatch" data-swatch="warm" aria-hidden="true"></span>
+                            <span>暖夜</span>
+                            <span class="theme-check" aria-hidden="true">✓</span>
+                        </button>
+                        <button type="button" class="header-menu-item" role="menuitemradio" data-theme-option="light" aria-checked="false">
+                            <span class="theme-swatch" data-swatch="light" aria-hidden="true"></span>
+                            <span>晨雾</span>
+                            <span class="theme-check" aria-hidden="true">✓</span>
+                        </button>
+                        <button type="button" class="header-menu-item" role="menuitemradio" data-theme-option="ocean" aria-checked="false">
+                            <span class="theme-swatch" data-swatch="ocean" aria-hidden="true"></span>
+                            <span>深海</span>
+                            <span class="theme-check" aria-hidden="true">✓</span>
+                        </button>
+                    </div>
+                </div>
                 <div class="admin-menu-wrap">
                     <button id="admin-menu-btn" class="sync-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="admin-menu" aria-label="片库管理" title="片库管理">
                         <svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3"/><path d="M12 3.5v2M12 18.5v2M4.8 7.6l1.7 1M17.5 15.4l1.7 1M4.8 16.4l1.7-1M17.5 8.6l1.7-1"/></svg>
@@ -99,11 +138,18 @@
     <div class="sidebar-backdrop hidden" id="sidebar-backdrop" aria-hidden="true"></div>
 
     <main id="main-content">
-            <section class="intro" aria-labelledby="page-title">
+            <section class="intro" id="intro" aria-labelledby="page-title">
+                <div class="intro-bg" id="intro-bg" aria-hidden="true"></div>
                 <div class="intro-copy">
+                    <p class="eyebrow" id="intro-eyebrow" hidden>精选推荐</p>
                     <h1 id="page-title">发现值得看的下一部</h1>
                     <p class="intro-desc">聚合 Netflix、Disney+、Max 等平台的 IMDb 高分与近期新片。</p>
+                    <div class="intro-meta" id="intro-meta" hidden></div>
+                    <div class="intro-actions" id="intro-actions" hidden></div>
                 </div>
+                <button class="intro-poster" id="intro-poster" type="button" hidden aria-label="查看精选作品详情">
+                    <img id="intro-poster-img" alt="" decoding="async">
+                </button>
             </section>
 
             <section class="workspace" aria-label="作品浏览与筛选">

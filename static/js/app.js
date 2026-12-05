@@ -732,8 +732,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupDisplayAdaptation();
     setupHeaderHeight();
     setupIntroCompact();
+    setupSpotlight();
     setupEvents();
     setupAdminMenu();
+    setupThemeMenu();
     setupFilterToggle();
     setupFilterPopover();
     setupFilterMoreDetails();
@@ -777,6 +779,131 @@ function setupIntroCompact() {
     try { seen = localStorage.getItem('intro_seen') === '1'; } catch (_) { seen = false; }
     if (seen) intro.classList.add('is-compact');
     try { localStorage.setItem('intro_seen', '1'); } catch (_) { /* 忽略存储失败 */ }
+}
+
+/* 首屏文案跟随当前 section：切到「我的片单」后标题仍写"发现值得看的下一部"会与内容矛盾 */
+const INTRO_COPY = {
+    discover: {
+        title: '发现值得看的下一部',
+        desc: '聚合 Netflix、Disney+、Max 等平台的 IMDb 高分与近期新片。',
+    },
+    library: {
+        title: '我的片单',
+        desc: '想看、在看、已看都在这里；可设优先级、个人评分与备注。',
+    },
+};
+
+function syncIntroCopy() {
+    const copy = INTRO_COPY[state.section] || INTRO_COPY.discover;
+    const heading = document.getElementById('page-title');
+    const desc = document.querySelector('.intro-desc');
+    if (heading && heading.textContent !== copy.title) heading.textContent = copy.title;
+    if (desc && desc.textContent !== copy.desc) desc.textContent = copy.desc;
+}
+
+/* ── 编辑感 hero ──────────────────────────────────────────────────────────
+   库内没有 backdrop_url，只有 poster_url；用海报模糊铺底当色彩场 + 清晰海报。
+   只在「发现」页生效；找不到够格的作品就退回纯文字 intro，不留半成品。 */
+function pickSpotlightTitle(titles) {
+    let best = null;
+    let bestScore = -1;
+    for (const title of titles) {
+        if (!title || title.catalog_available === false || title.id == null) continue;
+        const poster = sanitizeUrl(title.poster_url);
+        if (!poster || poster.startsWith('data:image/')) continue;
+        const rating = Number(title.imdb_rating) || 0;
+        const votes = Number(title.rating_votes) || 0;
+        if (rating < 7 || votes < 50) continue;
+        // 评分为主、票数做对数加成：避免 8.0/20 票压过 8.5/2000 票
+        const score = rating + Math.min(Math.log10(votes + 1), 4) * 0.35;
+        if (score > bestScore) { bestScore = score; best = title; }
+    }
+    return best;
+}
+
+function renderSpotlight(titles) {
+    const intro = document.getElementById('intro');
+    const bg = document.getElementById('intro-bg');
+    const posterBtn = document.getElementById('intro-poster');
+    const posterImg = document.getElementById('intro-poster-img');
+    const meta = document.getElementById('intro-meta');
+    const actions = document.getElementById('intro-actions');
+    const eyebrow = document.getElementById('intro-eyebrow');
+    if (!intro || !bg || !posterBtn || !posterImg || !meta || !actions) return;
+
+    const title = state.section === 'discover' && !state.search ? pickSpotlightTitle(titles) : null;
+    if (!title) {
+        intro.classList.remove('is-spotlight');
+        bg.style.backgroundImage = '';
+        posterBtn.hidden = true; meta.hidden = true; actions.hidden = true;
+        if (eyebrow) eyebrow.hidden = true;
+        syncIntroCopy();
+        return;
+    }
+
+    const poster = sanitizeUrl(title.poster_url);
+    const rating = Number(title.imdb_rating) || 0;
+    const tier = ratingTier(rating);
+    const typeLabel = title.type === 'movie' ? '电影' : '剧集';
+    const year = cardYear(title.release_date);
+    const genres = parseJsonList(title.genres_json).slice(0, 3);
+
+    intro.classList.add('is-spotlight');
+    intro.dataset.titleId = String(title.id);
+    bg.style.backgroundImage = `url("${tmdbPosterUrl(poster, 'w780')}")`;
+    if (eyebrow) eyebrow.hidden = false;
+
+    const heading = document.getElementById('page-title');
+    if (heading) heading.textContent = title.title;
+    const desc = document.querySelector('.intro-desc');
+    if (desc) desc.textContent = title.overview || '暂无剧情简介';
+
+    meta.innerHTML = [
+        `<span class="intro-score"${tier ? ` data-tier="${tier}"` : ''}>${rating.toFixed(1)}<small>IMDb</small></span>`,
+        `<span>${typeLabel}</span>`,
+        year ? `<span>${escapeHtml(year)}</span>` : '',
+        ...genres.map(g => `<span>${escapeHtml(g)}</span>`),
+    ].filter(Boolean).join('');
+    meta.hidden = false;
+
+    const status = title.watch_status || '';
+    actions.innerHTML = `
+        <button type="button" class="btn-primary" data-spotlight-action="detail">查看详情</button>
+        <button type="button" class="btn-copy-link" data-spotlight-action="watchlist"${status === 'watchlist' ? ' disabled' : ''}>${status === 'watchlist' ? '已在想看' : '加入想看'}</button>`;
+    actions.hidden = false;
+
+    posterImg.removeAttribute('srcset');
+    posterImg.src = tmdbPosterUrl(poster, 'w500');
+    posterImg.alt = `${title.title} 海报`;
+    posterBtn.hidden = false;
+    posterBtn.setAttribute('aria-label', `查看 ${title.title} 详情`);
+}
+
+function setupSpotlight() {
+    const intro = document.getElementById('intro');
+    if (!intro) return;
+    intro.addEventListener('click', event => {
+        if (!intro.classList.contains('is-spotlight')) return;
+        const id = intro.dataset.titleId;
+        if (!id) return;
+        const actionBtn = event.target.closest('[data-spotlight-action]');
+        if (actionBtn?.dataset.spotlightAction === 'watchlist') {
+            event.stopPropagation();
+            actionBtn.disabled = true;
+            actionBtn.textContent = '已在想看';
+            // setTitleStatus 内部已 catch 并回滚，这里据卡片权威状态复位按钮
+            Promise.resolve(setTitleStatus(id, 'watchlist', actionBtn)).then(() => {
+                if (readCurrentStatus(refForId(id)) !== 'watchlist') {
+                    actionBtn.disabled = false;
+                    actionBtn.textContent = '加入想看';
+                }
+            });
+            return;
+        }
+        if (actionBtn?.dataset.spotlightAction === 'detail' || event.target.closest('#intro-poster')) {
+            showDetail(id);
+        }
+    });
 }
 
 function hydrateStateFromUrl() {
@@ -890,6 +1017,7 @@ function syncControlsFromState() {
         button.classList.toggle('active', active);
         button.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
+    syncIntroCopy();
     const premiumBtn = document.getElementById('mode-premium');
     if (premiumBtn) {
         const active = premiumActive();
@@ -1310,6 +1438,7 @@ function renderTitles(titles, clear, rankBase = 0) {
         grid.innerHTML = '';
         state.loadedTitleIds = [];
         state.snapshotEntries = new Map();
+        renderSpotlight(titles);
     }
     if (clear && !titles.length) {
         renderEmptyState();
@@ -3746,6 +3875,66 @@ function closeAdminMenu(restoreFocus = false) {
     if (restoreFocus) button?.focus();
 }
 
+/* ── 主题皮肤 ──────────────────────────────────────────────────────────────
+   主题在 <head> 的内联脚本里已套用（防闪烁），这里只负责切换、持久化与菜单。
+   两个菜单互斥：打开主题菜单时关掉管理菜单，反之亦然。 */
+const THEME_SKINS = {
+    warm: { label: '暖夜', color: '#0f1013' },
+    light: { label: '晨雾', color: '#f6f4f0' },
+    ocean: { label: '深海', color: '#0b1017' },
+};
+
+function applyTheme(theme, { persist = true } = {}) {
+    const skin = THEME_SKINS[theme] ? theme : 'warm';
+    document.documentElement.dataset.theme = skin;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', THEME_SKINS[skin].color);
+    const label = document.getElementById('theme-current-label');
+    if (label) label.textContent = THEME_SKINS[skin].label;
+    document.querySelectorAll('#theme-menu [data-theme-option]').forEach(button => {
+        button.setAttribute('aria-checked', button.dataset.themeOption === skin ? 'true' : 'false');
+    });
+    if (persist) {
+        try { localStorage.setItem('theme_skin', skin); } catch (_) { /* 存储不可用仅本次生效 */ }
+    }
+}
+
+function closeThemeMenu(restoreFocus = false) {
+    const menu = document.getElementById('theme-menu');
+    const button = document.getElementById('theme-menu-btn');
+    if (!menu || menu.classList.contains('hidden')) return;
+    menu.classList.add('hidden');
+    button?.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) button?.focus();
+}
+
+function setupThemeMenu() {
+    const button = document.getElementById('theme-menu-btn');
+    const menu = document.getElementById('theme-menu');
+    if (!button || !menu) return;
+    // 与 <head> 内联脚本已套用的主题对齐（不重复写存储）
+    applyTheme(document.documentElement.dataset.theme || 'warm', { persist: false });
+
+    button.addEventListener('click', event => {
+        event.stopPropagation();
+        if (menu.classList.contains('hidden')) {
+            closeAdminMenu();
+            menu.classList.remove('hidden');
+            button.setAttribute('aria-expanded', 'true');
+            menu.querySelector('[aria-checked="true"]')?.focus();
+        } else {
+            closeThemeMenu(true);
+        }
+    });
+    menu.addEventListener('click', event => {
+        const option = event.target.closest('[data-theme-option]');
+        if (!option) return;
+        applyTheme(option.dataset.themeOption);
+        closeThemeMenu(true);
+        showToast(`主题已切换为「${THEME_SKINS[option.dataset.themeOption]?.label || ''}」`);
+    });
+}
+
 function setupAdminMenu() {
     const button = document.getElementById('admin-menu-btn');
     const menu = document.getElementById('admin-menu');
@@ -3753,6 +3942,7 @@ function setupAdminMenu() {
     button.addEventListener('click', event => {
         event.stopPropagation();
         if (menu.classList.contains('hidden')) {
+            closeThemeMenu();
             menu.classList.remove('hidden');
             button.setAttribute('aria-expanded', 'true');
             menu.querySelector('button:not(.hidden), a[href]')?.focus();
@@ -4037,6 +4227,7 @@ function setupEvents() {
         if (!event.target.closest('.surprise-split')) closeSurpriseScopeMenu();
         if (!event.target.closest('.filter-popover-wrap')) closeFilterPopover();
         if (!event.target.closest('.mode-split')) closeFreshMenu();
+        if (!event.target.closest('.theme-menu-wrap')) closeThemeMenu();
     });
 
     document.addEventListener('input', event => {
@@ -4201,6 +4392,7 @@ function setupEvents() {
             if (!document.getElementById('fresh-menu')?.classList.contains('hidden')) { closeFreshMenu(true); return; }
             if (!document.getElementById('filter-popover')?.classList.contains('hidden')) { closeFilterPopover(true); return; }
             if (!document.getElementById('surprise-scope-menu')?.classList.contains('hidden')) { closeSurpriseScopeMenu(true); return; }
+            if (!document.getElementById('theme-menu')?.classList.contains('hidden')) { closeThemeMenu(true); return; }
             // R4-06：Escape 关闭状态菜单时把焦点还给对应触发器
             if (document.querySelector('.status-menu:not(.hidden)')) closeStatusMenus(null, { restoreFocus: true });
             else closeModal();
