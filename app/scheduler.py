@@ -28,16 +28,23 @@ logger = logging.getLogger(__name__)
 JOB_ID = "daily_tmdb_sync"
 BACKFILL_JOB_ID = "nightly_channel_backfill"
 BACKFILL_LIMIT = 500
+# 夜间回填的写事务大小。慢速存储（如 USB）上事务过大时脏页装不进页缓存，
+# SQLite 会在事务中途溢写主库，既拖慢写入又与线上读请求抢占设备带宽；
+# 20 条一批可稳定跑满整个夜间窗口而不影响接口。
+BACKFILL_CHUNK_SIZE = 20
 
 
 async def run_channel_backfill_job():
-    """6.3：每夜同步后回填渠道核验（providers_checked_at 缺失或超过 45 天）。"""
+    """6.3：每夜同步后回填渠道核验（providers_checked_at 缺失或超过 30 天）。"""
     if not TMDB_API_KEY:
         logger.info("Channel backfill skipped: TMDB_API_KEY is not configured")
         return {"skipped": "missing_tmdb_api_key"}
     from app.backfill_channels import run as backfill_channels_run
 
-    stats = await backfill_channels_run(limit=BACKFILL_LIMIT, concurrency=5, newest_first=True)
+    stats = await backfill_channels_run(
+        limit=BACKFILL_LIMIT, concurrency=5, newest_first=True,
+        chunk_size=BACKFILL_CHUNK_SIZE,
+    )
     logger.info("Nightly channel backfill finished: %s", stats)
     return stats
 

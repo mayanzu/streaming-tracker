@@ -122,7 +122,8 @@ python -m app.backfill_channels --limit 500 --concurrency 5 --newest-first
 - 无论是否命中渠道都记录 `providers_checked_at`（空结果 30 天内不重复请求）；
 - 候选集同时覆盖“未标注渠道”和“已无活跃渠道（可能被旧策略误停用）”的作品。
   本库当前约 2 万条候选、其中约 858 部零活跃渠道，可分批执行或挂 cron。
-- 定时任务已接入：每夜同步后一小时自动回填 500 部（`providers_checked_at` 缺失或超过 45 天）。
+- 定时任务已接入：每夜同步后一小时自动回填 500 部（`providers_checked_at` 缺失或超过 30 天），
+  按 20 条一批写入（慢速存储上事务过大会在中途溢写主库并拖累线上读接口）。
 
 ## 数据回填与维护
 
@@ -135,6 +136,9 @@ python -m app.backfill_translations --titles --overviews --concurrency 4
 
 # 英文题材名归并为中文规范值
 python -m app.backfill_genres [--dry-run]
+
+# 观看渠道核验回填：整批事务写入 + 提交后归并 WAL，不影响线上读接口
+python -m app.backfill_channels --unverified-only --limit 50 --chunk-size 20
 
 # 日志与无界数据清理（availability 删除前会校验可见作品数不变）
 python -m app.maintenance prune-errors
