@@ -257,9 +257,17 @@ def _save_chunk(pending):
         conn.commit()
         started = time.time()
         checkpoint = conn.execute(f"PRAGMA wal_checkpoint({CHECKPOINT_MODE})").fetchone()
+        fallback = False
+        if checkpoint is not None and checkpoint[0]:
+            # RESTART 需要所有读事务退出才能重置 WAL 写位置；线上有并发读时
+            # 它会等到 busy_timeout 超时并一帧未复制，WAL 只会越堆越大。
+            # 退化为 PASSIVE：不阻塞读请求，至少把已提交帧复制回主库。
+            fallback = True
+            checkpoint = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         logger.info(
-            "channels-backfill chunk committed rows=%s checkpoint(busy,log,done)=%s in %.1fs",
-            rows, tuple(checkpoint) if checkpoint is not None else None, time.time() - started,
+            "channels-backfill chunk committed rows=%s checkpoint(busy,log,done)=%s%s in %.1fs",
+            rows, tuple(checkpoint) if checkpoint is not None else None,
+            " (fallback=PASSIVE)" if fallback else "", time.time() - started,
         )
         return rows
     except Exception:
