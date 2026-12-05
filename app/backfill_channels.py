@@ -8,6 +8,8 @@
 
 用法（容器内）：
     python -m app.backfill_channels [--limit N] [--concurrency 5] [--dry-run] [--newest-first]
+    python -m app.backfill_channels --unverified-only --limit 50   # 只压降未核验存量
+    python -m app.backfill_channels --unverified-only --chunk-size 20  # 调小写事务
 
 核验语义（7.5）：
 - 请求失败：不写库、不改动任何行；
@@ -22,6 +24,7 @@
 import argparse
 import asyncio
 import logging
+import time
 
 import httpx
 
@@ -36,6 +39,12 @@ logger = logging.getLogger("channels-backfill")
 CHUNK_SIZE = 50
 # 成功后（含空结果）的重查间隔：TMDB 侧未来可能上架/下架，避免每次全量重复请求
 RECHECK_DAYS = 30
+# 整批提交后用 RESTART 归并 WAL：只等写者（本进程），不阻塞线上读请求，
+# 且会把 WAL 写位置重置回起点，避免多批累积导致 checkpoint 成本二次增长。
+CHECKPOINT_MODE = "RESTART"
+# 回填连接的页缓存（KB）。默认 4MB 装不下一批脏页，SQLite 会在事务中途溢写主库，
+# 既拖慢写入又与线上读请求抢占设备带宽。
+CHUNK_CACHE_KB = 65536
 
 # R4-04 候选资格：只按核验时间判断；资料完整性仅影响优先级，不再排除候选
 _ELIGIBLE_CONDITION = (
@@ -105,7 +114,7 @@ def _merge_candidate_groups(priority, routine, limit):
     return selected_priority + selected_routine
 
 
-def _load_candidates(limit=0, newest_first=False):
+def _load_candidates(limit=0, newest_first=False, unverified_only=False):
     """加载两级候选队列（R4-04）。
 
     候选资格只看 providers_checked_at：为空（从未核验）或早于 RECHECK_DAYS 天。
@@ -117,12 +126,19 @@ def _load_candidates(limit=0, newest_first=False):
     limit>0 时为复查组保留约一半名额（至少 1 条），任一组不足时由另一组补足，
     避免完整老记录长期被缺失数据挤出。输出顺序为优先组在前；组内保持确定性：
     默认按 t.id 升序，newest_first 时按上映日期倒序。
+
+    unverified_only=True 时只取从未核验的条目：复查组与「已核验但资料不全」的
+    条目都不占名额，用于专门压降「未核验」存量。
     """
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
         order = "date(t.release_date) DESC, t.id DESC" if newest_first else "t.id"
         fetch_limit = limit if limit and limit > 0 else 0
+        if unverified_only:
+            return _fetch_candidate_group(
+                cursor, "t.providers_checked_at IS NULL", order, fetch_limit
+            )
         # 两组各取 limit 条：某组不足时才有足够数据由另一组补足
         priority = _fetch_candidate_group(cursor, _PRIORITY_CONDITION, order, fetch_limit)
         routine = _fetch_candidate_group(cursor, f"NOT {_PRIORITY_CONDITION}", order, fetch_limit)
@@ -131,71 +147,121 @@ def _load_candidates(limit=0, newest_first=False):
         conn.close()
 
 
+def _write_channels(cursor, title_id, providers, regions, labels, observed_at, offers=None):
+    """在调用方给定的游标上写入渠道（不管理事务）。
+
+    upsert 本次命中行，并把未出现的活跃行标记失效。空结果同样会停用该片所有
+    活跃渠道并记录检查时间（30 天内不重复请求）。
+    """
+    touched = 0
+    seen = []
+    for provider in providers:
+        cursor.execute(
+            "INSERT OR IGNORE INTO title_providers (title_id, provider_name) VALUES (?,?)",
+            (title_id, provider),
+        )
+        label = " / ".join(dict.fromkeys(labels.get(provider) or []))
+        for region in regions.get(provider) or [""]:
+            cursor.execute("""
+                INSERT INTO title_provider_availability
+                    (title_id, provider_name, region, monetization_type,
+                     first_seen_at, last_seen_at, is_active, provider_label)
+                VALUES (?, ?, ?, 'mixed', ?, ?, 1, ?)
+                ON CONFLICT(title_id, provider_name, region, monetization_type)
+                DO UPDATE SET last_seen_at=excluded.last_seen_at, is_active=1,
+                    provider_label=COALESCE(NULLIF(excluded.provider_label, ''),
+                        title_provider_availability.provider_label)
+            """, (title_id, provider, region, observed_at, observed_at, label))
+            touched += 1
+            seen.append((provider, region))
+        if label:
+            # 顺带标注同渠道的历史行（如迁移遗留的空 region 行），使其退出候选集
+            cursor.execute("""
+                UPDATE title_provider_availability
+                SET provider_label = ?
+                WHERE title_id = ? AND provider_name = ?
+                  AND (provider_label IS NULL OR provider_label = '')
+            """, (label, title_id, provider))
+    # 本次核验未出现的活跃行失效：只有请求成功才会走到这里
+    if seen:
+        placeholders = ",".join("(?,?)" for _ in seen)
+        flat = [value for pair in seen for value in pair]
+        cursor.execute(f"""
+            UPDATE title_provider_availability
+            SET is_active = 0
+            WHERE title_id = ? AND is_active = 1
+              AND (provider_name, region) NOT IN (VALUES {placeholders})
+        """, (title_id, *flat))
+    else:
+        cursor.execute("""
+            UPDATE title_provider_availability
+            SET is_active = 0
+            WHERE title_id = ? AND is_active = 1
+        """, (title_id,))
+    # R02：成功核验后同步重建逐地区 offer 的否定结论
+    if offers is not None:
+        cursor.execute("""
+            UPDATE title_watch_offers SET is_active = 0
+            WHERE title_id = ? AND is_active = 1
+        """, (title_id,))
+        touched += write_provider_offers(cursor, title_id, offers, observed_at)
+    cursor.execute(
+        "UPDATE titles SET providers_checked_at = ? WHERE id = ?",
+        (observed_at, title_id),
+    )
+    return touched
+
+
 def _save_channels(title_id, providers, regions, labels, observed_at, offers=None):
-    """单片核验成功后写入渠道：upsert 本次命中行，并把未出现的活跃行标记失效。
-    空结果同样会停用该片所有活跃渠道并记录检查时间（30 天内不重复请求）。"""
+    """单片核验成功后写入渠道（自带连接与事务）。"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
-        touched = 0
-        seen = []
-        for provider in providers:
-            cursor.execute(
-                "INSERT OR IGNORE INTO title_providers (title_id, provider_name) VALUES (?,?)",
-                (title_id, provider),
-            )
-            label = " / ".join(dict.fromkeys(labels.get(provider) or []))
-            for region in regions.get(provider) or [""]:
-                cursor.execute("""
-                    INSERT INTO title_provider_availability
-                        (title_id, provider_name, region, monetization_type,
-                         first_seen_at, last_seen_at, is_active, provider_label)
-                    VALUES (?, ?, ?, 'mixed', ?, ?, 1, ?)
-                    ON CONFLICT(title_id, provider_name, region, monetization_type)
-                    DO UPDATE SET last_seen_at=excluded.last_seen_at, is_active=1,
-                        provider_label=COALESCE(NULLIF(excluded.provider_label, ''),
-                            title_provider_availability.provider_label)
-                """, (title_id, provider, region, observed_at, observed_at, label))
-                touched += 1
-                seen.append((provider, region))
-            if label:
-                # 顺带标注同渠道的历史行（如迁移遗留的空 region 行），使其退出候选集
-                cursor.execute("""
-                    UPDATE title_provider_availability
-                    SET provider_label = ?
-                    WHERE title_id = ? AND provider_name = ?
-                      AND (provider_label IS NULL OR provider_label = '')
-                """, (label, title_id, provider))
-        # 本次核验未出现的活跃行失效：只有请求成功才会走到这里
-        if seen:
-            placeholders = ",".join("(?,?)" for _ in seen)
-            flat = [value for pair in seen for value in pair]
-            cursor.execute(f"""
-                UPDATE title_provider_availability
-                SET is_active = 0
-                WHERE title_id = ? AND is_active = 1
-                  AND (provider_name, region) NOT IN (VALUES {placeholders})
-            """, (title_id, *flat))
-        else:
-            cursor.execute("""
-                UPDATE title_provider_availability
-                SET is_active = 0
-                WHERE title_id = ? AND is_active = 1
-            """, (title_id,))
-        # R02：成功核验后同步重建逐地区 offer 的否定结论
-        if offers is not None:
-            cursor.execute("""
-                UPDATE title_watch_offers SET is_active = 0
-                WHERE title_id = ? AND is_active = 1
-            """, (title_id,))
-            touched += write_provider_offers(cursor, title_id, offers, observed_at)
-        cursor.execute(
-            "UPDATE titles SET providers_checked_at = ? WHERE id = ?",
-            (observed_at, title_id),
+        touched = _write_channels(
+            cursor, title_id, providers, regions, labels, observed_at, offers
         )
         conn.commit()
         return touched
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _save_chunk(pending):
+    """整批写入一个事务，提交后显式归并 WAL。
+
+    慢速存储（如 USB）上逐片提交会与线上读请求争抢 WAL checkpoint，把读接口拖到
+    超时甚至 500；改为每批一个事务并关闭自动 checkpoint 后，写入阶段几乎不占 IO，
+    checkpoint 集中到提交后一次完成且不阻塞读请求。
+
+    页缓存放大到 64MB：默认 4MB 装不下一批的脏页，SQLite 会在事务中途溢写主库，
+    既拖慢写入又与读请求抢占设备带宽。
+
+    pending: [(result_dict, observed_at), ...]，均为请求成功的条目。
+    """
+    conn = get_db_connection()
+    try:
+        conn.execute("PRAGMA wal_autocheckpoint = 0")
+        conn.execute(f"PRAGMA cache_size = -{CHUNK_CACHE_KB}")
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        rows = 0
+        for result, observed_at in pending:
+            rows += _write_channels(
+                cursor, result["id"], result["providers"], result["regions"],
+                result["labels"], observed_at, result.get("offers"),
+            )
+        conn.commit()
+        started = time.time()
+        checkpoint = conn.execute(f"PRAGMA wal_checkpoint({CHECKPOINT_MODE})").fetchone()
+        logger.info(
+            "channels-backfill chunk committed rows=%s checkpoint(busy,log,done)=%s in %.1fs",
+            rows, tuple(checkpoint) if checkpoint is not None else None, time.time() - started,
+        )
+        return rows
     except Exception:
         conn.rollback()
         raise
@@ -218,9 +284,12 @@ async def _resolve_one(row, client, semaphore):
     }
 
 
-async def run(limit=0, concurrency=5, dry_run=False, newest_first=False):
+async def run(limit=0, concurrency=5, dry_run=False, newest_first=False,
+              unverified_only=False, chunk_size=CHUNK_SIZE):
     await asyncio.to_thread(init_db)
-    candidates = await asyncio.to_thread(_load_candidates, limit, newest_first)
+    candidates = await asyncio.to_thread(
+        _load_candidates, limit, newest_first, unverified_only
+    )
     total = len(candidates)
     logger.info("channels-backfill candidates: %s", total)
     stats = {"total": total, "processed": 0, "rows": 0, "empty": 0, "failed": 0}
@@ -230,13 +299,15 @@ async def run(limit=0, concurrency=5, dry_run=False, newest_first=False):
         raise RuntimeError("TMDB_API_KEY is required")
 
     semaphore = asyncio.Semaphore(max(1, concurrency))
+    chunk_size = max(1, chunk_size)
     async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0)) as client:
-        for start in range(0, total, CHUNK_SIZE):
-            chunk = candidates[start:start + CHUNK_SIZE]
+        for start in range(0, total, chunk_size):
+            chunk = candidates[start:start + chunk_size]
             results = await asyncio.gather(
                 *(_resolve_one(row, client, semaphore) for row in chunk),
                 return_exceptions=True,
             )
+            pending = []
             for row, result in zip(chunk, results):
                 stats["processed"] += 1
                 if isinstance(result, Exception):
@@ -250,14 +321,21 @@ async def run(limit=0, concurrency=5, dry_run=False, newest_first=False):
                 if not result["providers"]:
                     stats["empty"] += 1
                 if not dry_run:
-                    # 成功核验（含空结果）：upsert 命中行 + 停用本次未出现的行
-                    stats["rows"] += await asyncio.to_thread(
-                        _save_channels, result["id"], result["providers"],
-                        result["regions"], result["labels"], _utc_now(), result.get("offers"),
+                    # 成功核验（含空结果）：整批攒进一个事务写入
+                    pending.append((result, _utc_now()))
+            if pending:
+                try:
+                    stats["rows"] += await asyncio.to_thread(_save_chunk, pending)
+                except Exception as exc:  # noqa: BLE001
+                    # 整批回滚：这批条目未记录核验时间，下轮仍是候选；
+                    # 不因单批锁竞争中止整轮长跑。
+                    logger.warning(
+                        "channels-backfill chunk write failed (rolled back, %s items): %s: %s",
+                        len(pending), type(exc).__name__, exc,
                     )
             logger.info(
                 "progress %s/%s rows=%s empty=%s failed=%s",
-                min(start + CHUNK_SIZE, total), total,
+                min(start + chunk_size, total), total,
                 stats["rows"], stats["empty"], stats["failed"],
             )
     return stats
@@ -269,6 +347,14 @@ def main():
     parser.add_argument("--concurrency", type=int, default=5)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--newest-first", action="store_true", help="优先回填最新上映的作品")
+    parser.add_argument(
+        "--unverified-only", action="store_true",
+        help="只处理从未核验的条目（不把名额分给复查组），用于压降未核验存量",
+    )
+    parser.add_argument(
+        "--chunk-size", type=int, default=CHUNK_SIZE,
+        help=f"每个写事务的条目数（默认 {CHUNK_SIZE}）；慢速存储上可调小",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -277,6 +363,7 @@ def main():
     stats = asyncio.run(run(
         limit=args.limit, concurrency=args.concurrency,
         dry_run=args.dry_run, newest_first=args.newest_first,
+        unverified_only=args.unverified_only, chunk_size=args.chunk_size,
     ))
     logger.info("channels-backfill finished: %s", stats)
 
