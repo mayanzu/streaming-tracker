@@ -685,6 +685,43 @@ def test_search_by_platform_name():
     assert get_titles(search="H")["total"] < get_titles(search="HBO")["total"]
 
 
+def test_search_orders_by_release_date_then_relevance():
+    """搜索结果默认按上映时间倒序，同日内相关度靠前。"""
+    old_exact = _insert_title(990331, title="HBO", rating=8.0, votes=3000,
+                              release="2015-01-01")
+    _add_availability(old_exact, "max")
+    _add_offer(old_exact, "HBO Max")
+    new_loose = _insert_title(990332, title="HBO搜索排序验证", rating=7.0, votes=3000,
+                              release="2026-01-01")
+    _add_availability(new_loose, "max")
+    _add_offer(new_loose, "HBO Max")
+    ids = [t["id"] for t in get_titles(search="HBO", limit=50)["titles"]]
+    assert ids.index(new_loose) < ids.index(old_exact), "新的作品应排在老的精确片名之前"
+
+
+def test_search_ascii_word_boundary_avoids_substring_matches():
+    """HBO 不应被 Neighborhood 里的 hbo 子串命中。"""
+    neighbor = _insert_title(990333, title="美好邻里", rating=8.0, votes=3000,
+                             release="2026-02-01")
+    conn = sqlite3.connect(os.environ["DATABASE_URL"])
+    try:
+        conn.execute(
+            "UPDATE titles SET original_title='Worst Neighborhood', overview='Neighborhood story' "
+            "WHERE tmdb_id=990333"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _add_availability(neighbor, "netflix")
+    assert neighbor not in {t["id"] for t in get_titles(search="HBO", limit=50)["titles"]}
+    # 独立单词 HBO 仍能命中
+    word_hit = _insert_title(990334, title="独立词HBO验证", rating=8.0, votes=3000,
+                             release="2026-03-01")
+    _add_availability(word_hit, "max")
+    _add_offer(word_hit, "HBO Max")
+    assert word_hit in {t["id"] for t in get_titles(search="HBO", limit=50)["titles"]}
+
+
 def test_imdb_id_search_exact():
     """R11：合法 IMDb ID/链接走精确检索，普通文本搜索不受影响。"""
     tid = _insert_title(990206, title="IMDb检索验证", imdb_id="tt9900206")

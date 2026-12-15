@@ -220,6 +220,42 @@ def _provider_match_filter(names):
     )
 
 
+def _glob_escape(value):
+    """把 GLOB 里的特殊字符转义成字面量（* ? [）。"""
+    return value.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+
+
+def _text_search_condition(columns, search):
+    """文本搜索条件与参数；返回 (sql, params)。
+
+    纯 ASCII 查询按**整词边界**匹配：`hbo` 只命中独立的 "HBO" / "HBO Max"，
+    不会被 "Neighborhood" 里的 hbo 子串捞出来（中文仍走子串 LIKE）。
+    边界定义：词前后不是 [a-z0-9]（或位于字符串首尾）。
+    """
+    query = (search or "").strip()
+    if not query:
+        return "", []
+    if all(ord(ch) < 128 for ch in query):
+        word = _glob_escape(query.lower())
+        patterns = (
+            f"{word}[^a-z0-9]*",
+            f"*[^a-z0-9]{word}[^a-z0-9]*",
+            f"*[^a-z0-9]{word}",
+        )
+        parts = []
+        params = []
+        for column in columns:
+            expr = f"lower(coalesce({column}, ''))"
+            parts.append("(" + " OR ".join(f"{expr} GLOB ?" for _ in patterns) + ")")
+            params.extend(patterns)
+        return "(" + " OR ".join(parts) + ")", params
+    like = f"%{query}%"
+    return (
+        "(" + " OR ".join(f"{column} LIKE ?" for column in columns) + ")",
+        [like] * len(columns),
+    )
+
+
 def _build_title_filters(title_type=None, search=None, region=None, min_rating=None,
                          genre=None, max_runtime=None,
                          exclude_watched=None, released_after=None, released_before=None,
@@ -237,19 +273,17 @@ def _build_title_filters(title_type=None, search=None, region=None, min_rating=N
             filters.append("t.imdb_id = ?")
             params.append(imdb_id)
         else:
-            like = f"%{search}%"
-            text_filter = (
-                "(t.title LIKE ? OR t.original_title LIKE ? OR t.overview LIKE ?"
-                " OR t.director LIKE ? OR t.cast_json LIKE ?)"
+            text_sql, text_params = _text_search_condition(
+                ("t.title", "t.original_title", "t.overview", "t.director", "t.cast_json"),
+                search,
             )
-            text_params = [like] * 5
             provider_filter = _provider_match_filter(provider_names)
             if provider_filter:
-                filters.append(f"({text_filter} OR {provider_filter[0]})")
+                filters.append(f"({text_sql} OR {provider_filter[0]})")
                 params.extend(text_params)
                 params.extend(provider_filter[1])
             else:
-                filters.append(text_filter)
+                filters.append(text_sql)
                 params.extend(text_params)
     if region:
         filters.append("""
@@ -386,22 +420,21 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                 filters.append("COALESCE(t.imdb_id, s.imdb_id) = ?")
                 params.append(imdb_id)
             elif search:
-                like = f"%{search}%"
-                text_filter = (
-                    "(COALESCE(t.title, s.title) LIKE ?"
-                    " OR COALESCE(t.original_title, s.original_title) LIKE ?"
-                    " OR t.overview LIKE ? OR t.director LIKE ? OR t.cast_json LIKE ?)"
+                text_sql, text_params = _text_search_condition(
+                    ("COALESCE(t.title, s.title)", "COALESCE(t.original_title, s.original_title)",
+                     "t.overview", "t.director", "t.cast_json"),
+                    search,
                 )
                 provider_filter = _provider_match_filter(
                     _provider_search_names(cursor, search)
                 )
                 if provider_filter:
-                    filters.append(f"({text_filter} OR {provider_filter[0]})")
-                    params.extend([like, like, like, like, like])
+                    filters.append(f"({text_sql} OR {provider_filter[0]})")
+                    params.extend(text_params)
                     params.extend(provider_filter[1])
                 else:
-                    filters.append(text_filter)
-                    params.extend([like, like, like, like, like])
+                    filters.append(text_sql)
+                    params.extend(text_params)
             if region:
                 filters.append("""
                     EXISTS (
@@ -482,10 +515,53 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                 "priority": "p.priority",
             }
             sort_col = sort_map.get(sort_by, "t.release_date")
-            # F-search 相关性排序：精确片名/ID > 片名包含 > 原名 > 主创 > 平台在架 > 其它；
-            # 非搜索路径保持原排序并追加 id 作为稳定 secondary key。
+            search_provider_names = (
+                _provider_search_names(cursor, search)
+                if search and not imdb_id else []
+            )
+            # 搜索排序：与发现页一致，先按所选排序（默认最近上映）排，再按相关性兜底。
+            # 之前把相关性 CASE 放第一位，导致搜 HBO 时先出片名命中的老片、
+            # 新上的 HBO 作品排在后面；现在时间优先，同一天内精确片名靠前。
             if search and not imdb_id:
-                order_sql = f"""ORDER BY
+                ascii_query = all(ord(ch) < 128 for ch in search)
+                if ascii_query:
+                    word = _glob_escape(search.lower())
+                    patterns = (
+                        f"{word}[^a-z0-9]*",
+                        f"*[^a-z0-9]{word}[^a-z0-9]*",
+                        f"*[^a-z0-9]{word}",
+                    )
+                    if search_provider_names:
+                        placeholders = ",".join("?" for _ in search_provider_names)
+                        provider_rank = (
+                            "WHEN EXISTS (SELECT 1 FROM title_watch_offers provider_rank "
+                            "WHERE provider_rank.title_id = t.id AND provider_rank.is_active=1 "
+                            f"AND provider_rank.provider_name IN ({placeholders})) THEN 3"
+                        )
+                        provider_rank_params = list(search_provider_names)
+                    else:
+                        provider_rank = ""
+                        provider_rank_params = []
+                    def _r(col):
+                        expr = f"lower(coalesce({col}, ''))"
+                        return "(" + " OR ".join(f"{expr} GLOB ?" for _ in patterns) + ")"
+                    order_sql = f"""ORDER BY
+                    {sort_col} {direction} NULLS LAST,
+                    CASE
+                        WHEN lower(coalesce(t.title, '')) = ? THEN 0
+                        WHEN {_r('t.title')} THEN 1
+                        WHEN {_r('t.original_title')} THEN 2
+                        {provider_rank}
+                        ELSE 4
+                    END,
+                    t.id DESC"""
+                    order_params = (
+                        [search.lower(), *patterns, *patterns]
+                        + provider_rank_params
+                    )
+                else:
+                    order_sql = f"""ORDER BY
+                    {sort_col} {direction} NULLS LAST,
                     CASE
                         WHEN t.title = ? THEN 0
                         WHEN t.title LIKE ? THEN 1
@@ -493,8 +569,8 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                         WHEN t.director LIKE ? OR t.cast_json LIKE ? THEN 3
                         ELSE 4
                     END,
-                    {sort_col} {direction} NULLS LAST, t.id DESC"""
-                order_params = [search, f"{search}%", f"%{search}%", f"%{search}%", f"%{search}%"]
+                    t.id DESC"""
+                    order_params = [search, f"{search}%", f"%{search}%", f"%{search}%", f"%{search}%"]
             else:
                 order_sql = f"ORDER BY {sort_col} {direction} NULLS LAST, t.id DESC"
                 order_params = []
@@ -503,10 +579,6 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                 FROM titles t
                 LEFT JOIN title_preferences p ON t.tmdb_id = p.tmdb_id AND t.type = p.type
             """
-            search_provider_names = (
-                _provider_search_names(cursor, search)
-                if search and not imdb_id else []
-            )
             where_sql, params = _build_title_filters(
                 title_type=title_type,
                 search=search,
@@ -537,15 +609,34 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                 select_params = [imdb_id]
             elif search:
                 # 6.4 搜索匹配原因：前端据此显示“片名匹配/简介提及”等提示
+                # 与 WHERE 用同一套文本匹配语义（ASCII 整词边界），否则
+                # "HBO" 会把 Neighborhood 的结果标成「原名匹配」排到平台结果前面。
                 like = f"%{search}%"
-                match_reason_sql = """,
+                ascii_query = all(ord(ch) < 128 for ch in search)
+                if ascii_query:
+                    word = _glob_escape(search.lower())
+                    patterns = (
+                        f"{word}[^a-z0-9]*",
+                        f"*[^a-z0-9]{word}[^a-z0-9]*",
+                        f"*[^a-z0-9]{word}",
+                    )
+                    def _match(col):
+                        expr = f"lower(coalesce({col}, ''))"
+                        return "(" + " OR ".join(f"{expr} GLOB ?" for _ in patterns) + ")"
+                    select_params = []
+                    for col in ("t.title", "t.original_title", "t.director", "t.cast_json", "t.overview"):
+                        select_params.extend(patterns)
+                else:
+                    def _match(col):
+                        return f"{col} LIKE ?"
+                    select_params = [like] * 5
+                match_reason_sql = f""",
                        CASE
-                           WHEN t.title LIKE ? THEN 'title'
-                           WHEN t.original_title LIKE ? THEN 'original'
-                           WHEN t.director LIKE ? THEN 'director'
-                           WHEN t.cast_json LIKE ? THEN 'cast'
-                           WHEN t.overview LIKE ? THEN 'overview'"""
-                select_params = [like, like, like, like, like]
+                           WHEN {_match('t.title')} THEN 'title'
+                           WHEN {_match('t.original_title')} THEN 'original'
+                           WHEN {_match('t.director')} THEN 'director'
+                           WHEN {_match('t.cast_json')} THEN 'cast'
+                           WHEN {_match('t.overview')} THEN 'overview'"""
                 if search_provider_names:
                     placeholders = ",".join("?" for _ in search_provider_names)
                     match_reason_sql += f"""
