@@ -162,6 +162,7 @@ function genreZh(name) {
 const MATCH_REASON_LABELS = {
     title: '片名匹配', original: '原名匹配', director: '导演匹配',
     cast: '演员匹配', overview: '简介提及', imdb: 'IMDb 编号',
+    provider: '平台在架',
 };
 
 function highlightSearch(text, query) {
@@ -3306,14 +3307,27 @@ function renderDataStatusGrid() {
 
     const zhUnknown = Number(zh.unknown || 0);
     const zhMarked = Math.max(total - zhUnknown, 0);
-    const providerText = provider.never_checked != null
-        ? `近 30 天已核验 ${Number(provider.verified_recent || 0).toLocaleString()} 部`
-          + ` · 未核验 ${Number(provider.never_checked).toLocaleString()} 部`
-          + (Number(provider.checked_empty || 0) > 0 ? ` · 确认暂无渠道 ${Number(provider.checked_empty).toLocaleString()} 部` : '')
-          + (Number(provider.active_offer_titles || 0) > 0 ? ` · 有效渠道 ${Number(provider.active_offer_titles).toLocaleString()} 部` : '')
-        : (channels.total
-            ? `${Number(channels.done || 0).toLocaleString()} / ${Number(channels.total).toLocaleString()} 部有核验记录`
-            : '—');
+    // 渠道覆盖三档互斥（primary + third-party + none == total），避免把
+    // 「只有 Plex/YouTube/腾讯等渠道」的作品误标成「暂无渠道」。
+    const hasCoverage = provider.no_channel_titles != null;
+    const primaryChannel = Number(provider.primary_channel_titles || 0);
+    const thirdPartyChannel = Number(provider.third_party_channel_titles || 0);
+    const noChannel = Number(provider.no_channel_titles || 0);
+    const providerText = hasCoverage
+        ? `有效渠道 ${(primaryChannel + thirdPartyChannel).toLocaleString()} 部`
+          + `（六大平台 ${primaryChannel.toLocaleString()} · 其他平台 ${thirdPartyChannel.toLocaleString()}）`
+          + (noChannel > 0 ? ` · 无任何渠道 ${noChannel.toLocaleString()} 部` : '')
+        : (provider.never_checked != null
+            ? `近 30 天已核验 ${Number(provider.verified_recent || 0).toLocaleString()} 部`
+              + ` · 未核验 ${Number(provider.never_checked).toLocaleString()} 部`
+            : (channels.total
+                ? `${Number(channels.done || 0).toLocaleString()} / ${Number(channels.total).toLocaleString()} 部有核验记录`
+                : '—'));
+    const verifyText = provider.verified_recent != null
+        ? `30 天内 ${Number(provider.verified_recent || 0).toLocaleString()} 部`
+          + ` · 待复查 ${Number(provider.verified_stale || 0).toLocaleString()} 部`
+          + ` · 从未核验 ${Number(provider.never_checked || 0).toLocaleString()} 部`
+        : '—';
 
     const rows = [
         ['当前状态', summary.join('；')],
@@ -3324,7 +3338,8 @@ function renderDataStatusGrid() {
         ['评分库', ds.age_hours != null
             ? `${formatAgeHours(ds.age_hours)}${ds.stale ? ' · 可能漏掉新开分作品' : ''}`
             : '缺失'],
-        ['渠道核验', providerText],
+        ['渠道覆盖', providerText],
+        ['渠道核验', verifyText],
         ['中文资料', zh.unknown != null
             ? `已标注 ${zhMarked.toLocaleString()} 部 · 待回填 ${zhUnknown.toLocaleString()} 部`
             : '—'],

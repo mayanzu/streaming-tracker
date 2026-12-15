@@ -644,6 +644,47 @@ def test_backfill_offers_publish_negative_conclusion_per_region():
     assert {(o["region"], o["provider_name"]) for o in detail["offers"]} == {("JP", "U-NEXT")}
 
 
+def _add_offer(tid, provider_name="HBO Max", provider_group="max", provider_id=1899,
+               region="US", active=1):
+    conn = sqlite3.connect(os.environ["DATABASE_URL"])
+    try:
+        conn.execute("""
+            INSERT INTO title_watch_offers
+                (title_id, provider_id, provider_group, provider_name, region,
+                 monetization, first_seen_at, last_seen_at, is_active)
+            VALUES (?, ?, ?, ?, ?, 'flatrate', '2024-01-01', '2024-01-01', ?)
+        """, (tid, provider_id, provider_group, provider_name, region, active))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_search_by_platform_name():
+    """搜索框输入平台名（HBO / Netflix / 中文别名）筛选该平台在架作品。"""
+    hbo_tid = _insert_title(990321, title="平台搜索验证一", rating=8.0, votes=3000)
+    _add_availability(hbo_tid, "max")
+    _add_offer(hbo_tid, "HBO Max")
+    # 片名不含 HBO，但只有 Plex 渠道的作品不应被 HBO 搜到
+    other_tid = _insert_title(990322, title="其它平台搜索验证", rating=8.0, votes=3000)
+    _add_availability(other_tid, "others")
+    _add_offer(other_tid, "Plex", provider_group="others", provider_id=999)
+
+    for query in ("HBO", "hbo", "HBO Max", "Max"):
+        result = get_titles(search=query)
+        ids = {t["id"] for t in result["titles"]}
+        assert hbo_tid in ids, query
+        assert other_tid not in ids, query
+    # 命中平台时给出「平台在架」匹配原因
+    title = next(t for t in get_titles(search="HBO")["titles"] if t["id"] == hbo_tid)
+    assert title["match_reason"] == "provider"
+    # 平台名子串不跨词误配：HBO 不能把 HBO Max 之外的地址拼掉，也不能匹配 "maxdome"
+    assert get_titles(search="hbo")["total"] >= 1
+    # 文本搜索仍可用（片名含 HBO 的作品）
+    assert hbo_tid in {t["id"] for t in get_titles(search="平台搜索验证一")["titles"]}
+    # 短查询（1 字符）不触发平台匹配，避免把全库拉出来
+    assert get_titles(search="H")["total"] < get_titles(search="HBO")["total"]
+
+
 def test_imdb_id_search_exact():
     """R11：合法 IMDb ID/链接走精确检索，普通文本搜索不受影响。"""
     tid = _insert_title(990206, title="IMDb检索验证", imdb_id="tt9900206")

@@ -128,6 +128,10 @@ async def ready(request: Request, response: Response):
             "provider_never_checked": int(checks.get("never_checked", 0)),
             "provider_verified_recent": int(checks.get("verified_recent", 0)),
             "active_offer_titles": int(checks.get("active_offer_titles", 0)),
+            # 渠道覆盖三档互斥：primary + third_party + none == total
+            "provider_primary_channel_titles": int(checks.get("primary_channel_titles", 0)),
+            "provider_third_party_channel_titles": int(checks.get("third_party_channel_titles", 0)),
+            "provider_no_channel_titles": int(checks.get("no_channel_titles", 0)),
         }
 
     return {

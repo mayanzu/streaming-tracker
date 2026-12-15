@@ -15,6 +15,7 @@ from app.db.connection import (
     DEFAULT_VISIBILITY_CONDITION,
     DEFAULT_VISIBILITY_CONDITION_T,
     PRIMARY_PROVIDER_CONDITION_T,
+    PROVIDERS,
     TRUSTED_RATING_CONDITION,
     TRUSTED_RATING_CONDITION_T,
     UNTRUSTED_RATING_CONDITION,
@@ -124,10 +125,105 @@ def _normalized_genre_values(genre):
     return normalize_genres([str(value)[:40] for value in values if value])
 
 
+# 搜索框输入平台名（如 HBO / Netflix / 腾讯）时，按该平台在架作品筛选。
+# 别名表处理中文品牌与常见简称 -> TMDB 正式平台名前缀；未命中别名的查询
+# 走「首个单词前缀相同」或「任一词元完全相同」的通用匹配（HBO -> HBO Max）。
+_PROVIDER_SEARCH_ALIASES = {
+    "hbo": ("HBO Max",),
+    "max": ("HBO Max",),
+    "hbomax": ("HBO Max",),
+    "hbo max": ("HBO Max",),
+    "netflix": ("Netflix",),
+    "奈飞": ("Netflix",),
+    "网飞": ("Netflix",),
+    "disney": ("Disney",),
+    "迪士尼": ("Disney",),
+    "disney+": ("Disney",),
+    "amazon": ("Amazon",),
+    "prime": ("Amazon Prime",),
+    "prime video": ("Amazon Prime",),
+    "亚马逊": ("Amazon",),
+    "apple": ("Apple TV",),
+    "apple tv": ("Apple TV",),
+    "苹果": ("Apple TV",),
+    "hulu": ("Hulu",),
+    "葫芦": ("Hulu",),
+    "paramount": ("Paramount",),
+    "派拉蒙": ("Paramount",),
+    "peacock": ("Peacock",),
+    "crunchyroll": ("Crunchyroll",),
+    "mubi": ("MUBI",),
+    "腾讯": ("Tencent",),
+    "爱奇艺": ("iQIYI",),
+    "优酷": ("Youku",),
+    "哔哩": ("Bilibili",),
+    "bilibili": ("Bilibili",),
+    "芒果": ("Mango",),
+}
+
+
+def _tokenize_provider_name(name):
+    """按非字母数字切分平台名（保留中文连续段），供平台名搜索匹配。"""
+    tokens = []
+    buf = ""
+    for ch in (name or "").lower():
+        if ch.isalnum():
+            buf += ch
+        elif buf:
+            tokens.append(buf)
+            buf = ""
+    if buf:
+        tokens.append(buf)
+    return tokens
+
+
+def _provider_search_names(cursor, search, limit=80):
+    """返回命中搜索词的平台名列表；搜索词太短或无匹配时返回空列表。
+
+    只扫 (is_active, provider_name, title_id) 索引下的去重平台名（约 900 个），
+    避免对 230 万条 offer 逐行 LIKE；后续用 provider_name IN (...) 精确过滤。
+    匹配规则：别名表优先；否则首词前缀相同，或任一词元完全相同（"hbo" -> "HBO Max"）。
+    """
+    query = (search or "").strip().lower()
+    if len(query) < 2:
+        return []
+    cursor.execute(
+        "SELECT DISTINCT provider_name FROM title_watch_offers WHERE is_active=1"
+    )
+    aliases = _PROVIDER_SEARCH_ALIASES.get(query)
+    prefixes = tuple(alias.lower() for alias in aliases) if aliases else ()
+    names = []
+    for (name,) in cursor.fetchall():
+        if not name:
+            continue
+        lowered = name.lower()
+        if prefixes:
+            if lowered.startswith(prefixes):
+                names.append(name)
+            continue
+        tokens = _tokenize_provider_name(name)
+        if lowered.startswith(query) or query in tokens:
+            names.append(name)
+    return names[:limit]
+
+
+def _provider_match_filter(names):
+    """`EXISTS (活跃 offer 的平台名命中)` 过滤片段与参数；无命中返回 None。"""
+    if not names:
+        return None
+    placeholders = ",".join("?" for _ in names)
+    return (
+        "EXISTS (SELECT 1 FROM title_watch_offers provider_search "
+        "WHERE provider_search.title_id = t.id AND provider_search.is_active=1 "
+        f"AND provider_search.provider_name IN ({placeholders}))",
+        list(names),
+    )
+
+
 def _build_title_filters(title_type=None, search=None, region=None, min_rating=None,
                          genre=None, max_runtime=None,
                          exclude_watched=None, released_after=None, released_before=None,
-                         year_from=None, year_to=None):
+                         year_from=None, year_to=None, provider_names=None):
     filters = []
     params = []
 
@@ -141,9 +237,20 @@ def _build_title_filters(title_type=None, search=None, region=None, min_rating=N
             filters.append("t.imdb_id = ?")
             params.append(imdb_id)
         else:
-            filters.append("(t.title LIKE ? OR t.original_title LIKE ? OR t.overview LIKE ? OR t.director LIKE ? OR t.cast_json LIKE ?)")
             like = f"%{search}%"
-            params.extend([like, like, like, like, like])
+            text_filter = (
+                "(t.title LIKE ? OR t.original_title LIKE ? OR t.overview LIKE ?"
+                " OR t.director LIKE ? OR t.cast_json LIKE ?)"
+            )
+            text_params = [like] * 5
+            provider_filter = _provider_match_filter(provider_names)
+            if provider_filter:
+                filters.append(f"({text_filter} OR {provider_filter[0]})")
+                params.extend(text_params)
+                params.extend(provider_filter[1])
+            else:
+                filters.append(text_filter)
+                params.extend(text_params)
     if region:
         filters.append("""
             EXISTS (
@@ -280,12 +387,21 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                 params.append(imdb_id)
             elif search:
                 like = f"%{search}%"
-                filters.append(
+                text_filter = (
                     "(COALESCE(t.title, s.title) LIKE ?"
                     " OR COALESCE(t.original_title, s.original_title) LIKE ?"
                     " OR t.overview LIKE ? OR t.director LIKE ? OR t.cast_json LIKE ?)"
                 )
-                params.extend([like, like, like, like, like])
+                provider_filter = _provider_match_filter(
+                    _provider_search_names(cursor, search)
+                )
+                if provider_filter:
+                    filters.append(f"({text_filter} OR {provider_filter[0]})")
+                    params.extend([like, like, like, like, like])
+                    params.extend(provider_filter[1])
+                else:
+                    filters.append(text_filter)
+                    params.extend([like, like, like, like, like])
             if region:
                 filters.append("""
                     EXISTS (
@@ -366,7 +482,7 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                 "priority": "p.priority",
             }
             sort_col = sort_map.get(sort_by, "t.release_date")
-            # F-search 相关性排序：精确片名/ID > 片名包含 > 原名 > 主创 > 简介；
+            # F-search 相关性排序：精确片名/ID > 片名包含 > 原名 > 主创 > 平台在架 > 其它；
             # 非搜索路径保持原排序并追加 id 作为稳定 secondary key。
             if search and not imdb_id:
                 order_sql = f"""ORDER BY
@@ -387,6 +503,10 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                 FROM titles t
                 LEFT JOIN title_preferences p ON t.tmdb_id = p.tmdb_id AND t.type = p.type
             """
+            search_provider_names = (
+                _provider_search_names(cursor, search)
+                if search and not imdb_id else []
+            )
             where_sql, params = _build_title_filters(
                 title_type=title_type,
                 search=search,
@@ -399,6 +519,7 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
                 released_before=released_before,
                 year_from=year_from,
                 year_to=year_to,
+                provider_names=search_provider_names,
             )
 
             select_sql = """
@@ -417,16 +538,28 @@ def get_titles(page=1, limit=20, sort_by="release_date", order="desc",
             elif search:
                 # 6.4 搜索匹配原因：前端据此显示“片名匹配/简介提及”等提示
                 like = f"%{search}%"
-                select_sql += """,
+                match_reason_sql = """,
                        CASE
                            WHEN t.title LIKE ? THEN 'title'
                            WHEN t.original_title LIKE ? THEN 'original'
                            WHEN t.director LIKE ? THEN 'director'
                            WHEN t.cast_json LIKE ? THEN 'cast'
-                           WHEN t.overview LIKE ? THEN 'overview'
+                           WHEN t.overview LIKE ? THEN 'overview'"""
+                select_params = [like, like, like, like, like]
+                if search_provider_names:
+                    placeholders = ",".join("?" for _ in search_provider_names)
+                    match_reason_sql += f"""
+                           WHEN EXISTS (
+                               SELECT 1 FROM title_watch_offers provider_search
+                               WHERE provider_search.title_id = t.id
+                                 AND provider_search.is_active=1
+                                 AND provider_search.provider_name IN ({placeholders})
+                           ) THEN 'provider'"""
+                    select_params.extend(search_provider_names)
+                match_reason_sql += """
                            ELSE ''
                        END AS match_reason"""
-                select_params = [like, like, like, like, like]
+                select_sql += match_reason_sql
 
         query = f"""
             {select_sql}
@@ -1014,6 +1147,47 @@ def get_stats():
 
         # D1：数据质量与核验进度聚合——只暴露能指导行动的字段，
         # 成功空结果（checked_empty）不等于失败，也不强迫制造渠道。
+        #
+        # 渠道覆盖按「作品」分三档互斥，且以 is_active 的真值来源为准：
+        #   primary / third_party / none = 可见总数
+        # - primary：六大平台在架（title_provider_availability，平台筛选用的表）
+        # - third_party：仅有其他平台在架（title_watch_offers，如 Plex/YouTube/腾讯/Vimeo）
+        # - none：一条在架记录都没有——这才是「确认暂无渠道」
+        # 旧口径的 checked_empty 只看六大平台表，会把 1000+ 部有 Plex/Apple TV Store
+        # 渠道的作品误标成「暂无渠道」，因此保留字段但不再作为对外语义。
+        # 三档依赖两套表，先按 title 物化覆盖标记，避免相关子查询跑十余次（USB2 上会到 14s）。
+        _primary_providers_sql = ",".join(f"'{name}'" for name in PROVIDERS)
+        cursor.execute("""
+            CREATE TEMP TABLE IF NOT EXISTS _stats_coverage (
+                id INTEGER PRIMARY KEY, has_primary INTEGER, has_third INTEGER
+            )
+        """)
+        cursor.execute("DELETE FROM _stats_coverage")
+        cursor.execute(
+            f"""
+            INSERT INTO _stats_coverage (id, has_primary, has_third)
+            SELECT v.id,
+                   CASE WHEN EXISTS (
+                       SELECT 1 FROM title_provider_availability a
+                       WHERE a.title_id = v.id AND a.is_active = 1
+                         AND a.provider_name IN ({_primary_providers_sql})
+                   ) THEN 1 ELSE 0 END,
+                   CASE WHEN EXISTS (
+                       SELECT 1 FROM title_watch_offers o
+                       WHERE o.title_id = v.id AND o.is_active = 1
+                   ) THEN 1 ELSE 0 END
+            FROM _stats_visible v
+            """
+        )
+        cursor.execute("""
+            SELECT
+                SUM(CASE WHEN c.has_primary = 1 THEN 1 ELSE 0 END) AS primary_count,
+                SUM(CASE WHEN c.has_primary = 0 AND c.has_third = 1 THEN 1 ELSE 0 END) AS third_party_count,
+                SUM(CASE WHEN c.has_primary = 0 AND c.has_third = 0 THEN 1 ELSE 0 END) AS none_count
+            FROM _stats_coverage c
+        """)
+        coverage_row = cursor.fetchone()
+
         cursor.execute("""
             SELECT COALESCE(t.zh_quality, 'unknown') AS quality, COUNT(*) AS count
             FROM titles t
@@ -1031,27 +1205,27 @@ def get_stats():
                           AND t.providers_checked_at < datetime('now', '-30 days')
                          THEN 1 ELSE 0 END) AS verified_stale,
                 SUM(CASE WHEN t.providers_checked_at IS NULL THEN 1 ELSE 0 END) AS never_checked,
-                SUM(CASE WHEN t.providers_checked_at IS NOT NULL
-                          AND NOT EXISTS (
-                              SELECT 1 FROM title_provider_availability a
-                              WHERE a.title_id = t.id AND a.is_active = 1
-                          ) THEN 1 ELSE 0 END) AS checked_empty
+                SUM(CASE WHEN c.has_primary = 0 AND c.has_third = 0
+                         THEN 1 ELSE 0 END) AS checked_empty
             FROM titles t
             JOIN _stats_visible v ON v.id = t.id
+            JOIN _stats_coverage c ON c.id = t.id
         """)
         provider_row = cursor.fetchone()
         cursor.execute("""
-            SELECT COUNT(*) AS count FROM _stats_visible v
-            WHERE EXISTS (
-                SELECT 1 FROM title_watch_offers o
-                WHERE o.title_id = v.id AND o.is_active = 1
-            )
+            SELECT COUNT(*) AS count FROM _stats_coverage c
+            WHERE c.has_primary = 1 OR c.has_third = 1
         """)
         active_offer_titles = cursor.fetchone()["count"]
         provider_check = {
             "verified_recent": int(provider_row["verified_recent"] or 0),
             "verified_stale": int(provider_row["verified_stale"] or 0),
             "never_checked": int(provider_row["never_checked"] or 0),
+            # 三档互斥覆盖（primary + third_party + none == total）
+            "primary_channel_titles": int(coverage_row["primary_count"] or 0),
+            "third_party_channel_titles": int(coverage_row["third_party_count"] or 0),
+            "no_channel_titles": int(coverage_row["none_count"] or 0),
+            # 兼容旧字段：checked_empty 已改为「完全无渠道」，与 no_channel_titles 同值
             "checked_empty": int(provider_row["checked_empty"] or 0),
             "active_offer_titles": int(active_offer_titles or 0),
         }

@@ -144,9 +144,46 @@ def test_provider_check_aggregates():
         "verified_recent": 2,        # recent + empty（成功空结果同样是已核验）
         "verified_stale": 1,
         "never_checked": 1,
-        "checked_empty": 1,          # empty：已核验但无活跃渠道
-        "active_offer_titles": 1,
+        # 三档互斥覆盖：recent/stale/never 都有 netflix availability；empty 只有亚洲产地
+        "primary_channel_titles": 3,
+        "third_party_channel_titles": 0,
+        "no_channel_titles": 1,
+        "checked_empty": 1,          # empty：已核验且完全没有渠道
+        "active_offer_titles": 3,    # 有渠道（六大平台或其他平台）的作品数
     }
+
+
+def test_provider_check_coverage_counts_third_party_offers():
+    """只有 Plex/YouTube/腾讯等非六大平台渠道的作品算第三档，不算「无渠道」。"""
+    from app.db.queries import get_stats
+
+    _fixture_titles()
+    conn = _connect()
+    try:
+        # 只有其他平台 offer、没有六大平台 availability 的作品
+        # （可见性靠亚洲产地，正如线上 1011 部三档作品都是亚洲产地片）
+        third_party = _insert_title(996010, zh_quality="full")
+        _add_origin(third_party)
+        _add_offer(third_party, provider_id=192, region="US")
+        conn.execute(
+            "UPDATE title_watch_offers SET provider_group='others', provider_name='YouTube'"
+            " WHERE title_id=?",
+            (third_party,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = get_stats()
+    provider = stats["provider_check"]
+    assert provider["third_party_channel_titles"] == 1
+    assert provider["no_channel_titles"] == 1
+    # 覆盖三档之和必须等于可见总数
+    assert (
+        provider["primary_channel_titles"]
+        + provider["third_party_channel_titles"]
+        + provider["no_channel_titles"]
+    ) == stats["total"]
 
 
 def test_zh_quality_distribution_includes_unknown():
@@ -174,5 +211,8 @@ def test_ready_exposes_data_health():
         "zh_unknown": 1,
         "provider_never_checked": 1,
         "provider_verified_recent": 2,
-        "active_offer_titles": 1,
+        "active_offer_titles": 3,
+        "provider_primary_channel_titles": 3,
+        "provider_third_party_channel_titles": 0,
+        "provider_no_channel_titles": 1,
     }

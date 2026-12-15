@@ -215,6 +215,13 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_watch_offers_title_active
         ON title_watch_offers(title_id, is_active, provider_id)
     """)
+    # 搜索「平台名」（如 HBO / Netflix）筛选该平台在架作品：
+    # 没有这条索引时 provider_name LIKE 要全表扫 230 万行（~23s），
+    # 有它之后 is_active=1 + provider_name 前缀等值可走索引（~0.1s）。
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_watch_offers_active_provider
+        ON title_watch_offers(is_active, provider_name, title_id)
+    """)
 
     # L2 持久化缓存：TMDB 协同过滤推荐结果跨进程重启保留（默认 7 天）
     cursor.execute("""
