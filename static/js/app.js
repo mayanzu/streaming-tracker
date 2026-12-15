@@ -3307,6 +3307,16 @@ function renderDataStatusGrid() {
 
     const zhUnknown = Number(zh.unknown || 0);
     const zhMarked = Math.max(total - zhUnknown, 0);
+    const zhKnown = Object.keys(zh).some(key => key !== 'unknown');
+    const zhParts = [
+        ['完整', zh.full], ['机翻', zh.machine], ['仅简介', zh.overview_only],
+        ['仅片名', zh.title_only], ['无中文', zh.none],
+    ].filter(([, count]) => Number(count) > 0)
+        .map(([label, count]) => `${label} ${Number(count).toLocaleString()}`);
+    if (zhUnknown > 0) zhParts.push(`待回填 ${zhUnknown.toLocaleString()}`);
+    const zhText = zhKnown || zhUnknown > 0
+        ? (zhParts.length ? zhParts.join(' · ') : `已标注 ${zhMarked.toLocaleString()} 部`)
+        : '—';
     // 渠道覆盖三档互斥（primary + third-party + none == total），避免把
     // 「只有 Plex/YouTube/腾讯等渠道」的作品误标成「暂无渠道」。
     const hasCoverage = provider.no_channel_titles != null;
@@ -3340,9 +3350,7 @@ function renderDataStatusGrid() {
             : '缺失'],
         ['渠道覆盖', providerText],
         ['渠道核验', verifyText],
-        ['中文资料', zh.unknown != null
-            ? `已标注 ${zhMarked.toLocaleString()} 部 · 待回填 ${zhUnknown.toLocaleString()} 部`
-            : '—'],
+        ['中文资料', zhText],
         ['片单待补全', `${Number(stats.library_pending || 0).toLocaleString()} 部`],
     ];
     grid.innerHTML = rows.map(([label, value]) => (
