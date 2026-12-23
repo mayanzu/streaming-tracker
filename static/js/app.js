@@ -1181,11 +1181,33 @@ function renderGenreChips() {
     state.genres.forEach(name => {
         if (!items.some(item => item.name === name)) items.push({ name, count: null });
     });
+    // 题材按钮来自 /api/stats，冷页缓存下要数秒才到；手机抽屉开着时补渲染会在
+    // 「更多条件」上方凭空多出近 400px，把用户正在看的内容整体顶下去，像抽屉自己跳了。
+    // 记录「更多条件」在视口里的位置，渲染后按位移回补 scrollTop。
+    const panel = document.querySelector('body > .filter-panel.drawer-mode');
+    const anchor = document.querySelector('.filter-more-details');
+    let compensate = null;
+    if (panel && anchor && document.body.classList.contains('sidebar-open')) {
+        const anchorRect = anchor.getBoundingClientRect();
+        const panelRect = panel.getBoundingClientRect();
+        // 锚点原本在视口内才需要回补：它在视口下方时，补渲染不影响用户当前看的区域
+        if (anchorRect.top < panelRect.bottom && anchorRect.bottom > panelRect.top) {
+            compensate = { panel, anchor, top: anchorRect.top, scrollTop: panel.scrollTop };
+        }
+    }
     container.innerHTML = items.map(item => `
         <button type="button" class="filter-btn genre-chip${selected.has(item.name) ? ' active' : ''}"
             data-genre="${escapeHtml(item.name)}" aria-pressed="${selected.has(item.name) ? 'true' : 'false'}">
             ${escapeHtml(genreZh(item.name))}${item.count != null ? `<span class="genre-count">${Number(item.count).toLocaleString()}</span>` : ''}
         </button>`).join('');
+    if (compensate) {
+        // 浏览器原生 scroll anchoring 若已把内容稳住，scrollTop 会自己变 —— 此时不再插手，
+        // 否则会和原生行为叠加成双倍位移。反之 scrollTop 没动但内容挪了，按位移补回来。
+        if (compensate.panel.scrollTop === compensate.scrollTop) {
+            const shift = compensate.anchor.getBoundingClientRect().top - compensate.top;
+            if (shift > 0) compensate.panel.scrollTop += shift;
+        }
+    }
 }
 
 async function loadSyncStatus() {

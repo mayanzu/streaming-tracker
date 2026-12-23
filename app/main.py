@@ -12,6 +12,7 @@ import logging
 from app.api import router
 from app.config import STATIC_DIR, SYNC_ENABLED, TMDB_API_KEY, TMDB_BASE_URL
 from app.db import init_db
+from app.db.queries import get_stats
 
 from app.scheduler import start_scheduler, stop_scheduler
 from app.sync import sync_if_empty
@@ -77,6 +78,17 @@ async def lifespan(app: FastAPI):
     logger.info("Starting up...")
     # init_db 含建表/迁移/大库索引检查，放线程池避免阻塞事件循环
     await asyncio.to_thread(init_db)
+    # 预热统计缓存：/api/stats 冷读要扫 1.4GB 库（USB 盘冷页缓存时约 6s），
+    # 首个访问者的题材按钮会晚到近 10 秒才渲染，手机上筛选抽屉因此中途变高、跳动。
+    # 后台先算一次，首个请求就能命中热缓存。
+    async def _warm_stats():
+        try:
+            await asyncio.to_thread(get_stats)
+            logger.info("Stats cache warmed up")
+        except Exception as exc:  # 预热失败不应阻止启动
+            logger.warning("Stats cache warm-up failed: %s", exc)
+
+    app.state.stats_warm_task = asyncio.create_task(_warm_stats())
     # 路由器场景 SYNC_ENABLED=false 时跳过对 api.themoviedb.org 的启动校验，
     # 避免无外网 / 无 key 时浪费一次 10s HTTPS 超时
     if SYNC_ENABLED:
@@ -84,6 +96,11 @@ async def lifespan(app: FastAPI):
     app.state.scheduler = start_scheduler()
     app.state.initial_sync_task = asyncio.create_task(sync_if_empty())
     yield
+    stats_warm_task = getattr(app.state, "stats_warm_task", None)
+    if stats_warm_task and not stats_warm_task.done():
+        stats_warm_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await stats_warm_task
     initial_sync_task = getattr(app.state, "initial_sync_task", None)
     if initial_sync_task and not initial_sync_task.done():
         initial_sync_task.cancel()

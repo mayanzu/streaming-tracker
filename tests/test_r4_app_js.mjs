@@ -177,12 +177,35 @@ await check('状态菜单触发器带 data-status-menu-trigger 与 aria-controls
         vm.runInContext('statusMenuId("", "movie:1")', refCtx));
 });
 
-await check('快照卡片不渲染假批量复选框，批量全选只含目录 id', () => {
+await check('快照卡片不渲染假批量复选框、批量全选只含目录 id', () => {
     const cardSlice = part('function createMissingCatalogCard(', 'async function openMissingDetail(');
     assert.ok(!cardSlice.includes('<span class="batch-check"'));
     assert.ok(src.includes('快照暂不支持批量状态操作'));
     const selectAllSlice = part("if (action?.dataset.action === 'batch-select-all')", "if (action?.dataset.action === 'batch-exit')");
     assert.ok(selectAllSlice.includes('state.loadedTitleIds'));
+});
+
+// ── 5. 移动端抽屉：题材按钮晚到时不把内容顶下去 ──
+// 题材按钮来自 /api/stats，冷页缓存下要数秒才到；抽屉开着时补渲染会在
+// 「更多条件」上方多出近 400px，用户正在看的内容被整体顶走（像抽屉自己跳了）。
+await check('renderGenreChips 在抽屉打开时按位移回补 scrollTop', () => {
+    const chipSlice = part('function renderGenreChips()', 'async function loadSyncStatus(');
+    assert.ok(chipSlice.includes("document.querySelector('body > .filter-panel.drawer-mode')"),
+        '未找到抽屉滚动容器');
+    assert.ok(chipSlice.includes("document.querySelector('.filter-more-details')"),
+        '未找到用于定位的锚点');
+    assert.ok(chipSlice.includes('sidebar-open'), '未判断抽屉是否打开');
+    assert.ok(chipSlice.includes('compensate.panel.scrollTop += shift'),
+        '未按位移回补 scrollTop');
+});
+
+await check('抽屉关闭时不回补 scrollTop（避免误滚）', () => {
+    const chipSlice = part('function renderGenreChips()', 'async function loadSyncStatus(');
+    // 回补必须发生在写入 innerHTML 之后：先量旧位置，再量新位置，才知道位移多少
+    const innerIdx = chipSlice.indexOf('container.innerHTML =');
+    const measureIdx = chipSlice.indexOf('compensate.anchor.getBoundingClientRect().top - compensate.top');
+    assert.ok(innerIdx > 0 && measureIdx > innerIdx,
+        '位移测量必须发生在 innerHTML 写入之后');
 });
 
 console.log(`\n${passed.length} 项探针全部通过`);
