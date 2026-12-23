@@ -91,6 +91,7 @@
     --fs-xl: 1.18rem;     /* 20px */
     --fs-2xl: 1.41rem;    /* 24px */
     --fs-3xl: 1.88rem;    /* 32px */
+    --fs-input: .95rem;   /* 16px：iOS 聚焦输入框时不触发页面缩放的最小字号 */
     --lh-tight: 1.2;
     --lh-normal: 1.5;
     --lh-loose: 1.7;
@@ -1920,11 +1921,11 @@ body.batch-mode .title-card.is-selected .batch-check::after {
         overscroll-behavior: contain;
         overflow-y: auto;
     }
-    /* R09：抽屉顶部标题栏 + 底部“重置 / 查看结果”出口 */
+    /* 抽屉顶部标题栏 + 底部“重置 / 查看结果”出口 */
     .drawer-head {
         display: flex; align-items: center; justify-content: space-between;
         position: sticky; top: 0; z-index: 80; flex: none; margin: 0;
-        padding: 14px 20px 12px; background: var(--bg); border-bottom: 1px solid var(--line);
+        padding: calc(14px + env(safe-area-inset-top)) 20px 12px; background: var(--bg); border-bottom: 1px solid var(--line);
     }
     .drawer-title { font-size: 1rem; font-weight: 700; color: var(--text); }
     .drawer-close {
@@ -1973,16 +1974,21 @@ body.batch-mode .title-card.is-selected .batch-check::after {
         min-height: 44px; padding: 8px 12px;
         border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface);
     }
-    .mode-split { position: relative; display: inline-flex; }
+    /* 手机端时间窗口菜单是流内块：必须让它换行独占一行，否则 nowrap 会把“近期新片”按钮挤成竖排窄条 */
+    .mode-split { position: relative; display: flex; flex-wrap: wrap; flex: 1 1 auto; }
     .mode-split .mode-fresh-more { flex: none; min-width: 44px; }
-    .fresh-menu { position: static; width: 100%; margin-top: 8px; }
+    .mode-split .filter-btn:not(.mode-fresh-more) { flex: 1 1 auto; }
+    .fresh-menu { position: static; flex: 1 0 100%; width: 100%; margin-top: 8px; }
     .filter-more-btn { display: none; }
     .filter-popover-head { display: none; }
     .search-wrap .search-kbd { display: none; }
+    /* 抽屉本身是唯一滚动容器：抽屉里的浮层必须交出桌面的限高/内部滚动，
+       否则手机滑到浮层底部（153px）就卡死，抽屉外层再也滚不到“更多条件” */
     .filter-popover {
         position: static; z-index: auto; display: block; width: auto; padding: 0;
         border: 0; background: none; box-shadow: none; animation: none;
         backdrop-filter: none; -webkit-backdrop-filter: none;
+        max-height: none; overflow: visible; overscroll-behavior: auto;
     }
     .filter-popover .filter-section { display: block; padding: 0 20px; margin-bottom: 20px; }
     .filter-popover .filter-section-genre { grid-column: auto; }
@@ -1999,8 +2005,16 @@ body.batch-mode .title-card.is-selected .batch-check::after {
     .filter-more-chevron { width: 12px; margin-left: auto; transition: transform 200ms var(--ease); }
     .filter-more-details[open] .filter-more-chevron { transform: rotate(180deg); }
     .filter-details-grid { grid-template-columns: 1fr; gap: 0; }
-    .genre-chips { max-height: none; overflow: visible; }
+    /* 抽屉里题材不再内部滚动，桌面限高留下的底部渐隐遮罩要一起去掉，否则最后一行被蒙灰 */
+    .genre-chips {
+        max-height: none; overflow: visible;
+        padding-bottom: 0; margin-bottom: 0;
+        -webkit-mask-image: none; mask-image: none;
+    }
     .select-wrap, .filter-select { width: 100%; }
+    /* iOS 聚焦 <16px 的输入/下拉会自动放大整页，手机上统一抬到 16px */
+    .filter-select, .batch-priority, .personal-select, .personal-note-input,
+    .viewing-region-picker select, .app-dialog-input { font-size: var(--fs-input); }
     .select-wrap .filter-field-label { display: block; margin-bottom: 6px; }
     .filter-select { height: 44px; border-radius: var(--r-sm); padding-inline: 12px 32px; -webkit-appearance: none; appearance: none; }
     .sort-wrap { display: grid; grid-template-columns: minmax(0, 1fr) var(--tap); gap: 8px; }

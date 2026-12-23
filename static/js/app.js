@@ -3474,6 +3474,9 @@ function commitSearch(value) {
 
 /* N02：只有目标已经滚到顶栏下面时才滚动，且留出顶栏高度 */
 function scrollWorkspaceIntoView(targetSelector = '.workspace') {
+    // 移动端筛选抽屉打开时背景页面已锁定滚动：此时滚页面只会在抽屉下面跳动，
+    // 关闭抽屉后视口位置会莫名其妙地偏离，所以抽屉期间不滚。
+    if (document.body.classList.contains('sidebar-open')) return;
     const target = document.querySelector(targetSelector) || document.querySelector('.workspace');
     if (!target) return;
     const headerH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--header-h')) || 64;
