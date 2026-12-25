@@ -2463,12 +2463,51 @@ async function loadRelated(id, requestId = null) {
                 <span class="related-title">${escapeHtml(item.title)}</span>
                 <span class="related-rating">${item.imdb_rating ? Number(item.imdb_rating).toFixed(1) : '待开分'}${item.reason ? ` · ${escapeHtml(item.reason)}` : ''}</span>
             </button>`).join('');
+        setupRelatedRowGestures(row);
         row.querySelectorAll('[data-related-id]').forEach(btn => {
             btn.addEventListener('click', () => showDetail(btn.getAttribute('data-related-id')));
         });
     } catch (_) {
         row.innerHTML = '<span class="related-empty">推荐加载失败</span>';
     }
+}
+
+/* 同类推荐横排的手势保护：
+   1) 横滑时容器自己滚，不被详情页的上一部/下一部手势抢走；
+   2) 滑完松手落在某张卡片上时，不当作点击（否则横滑直接跳到那部作品）。 */
+function setupRelatedRowGestures(row) {
+    if (row.dataset.gesturesBound === '1') return;
+    row.dataset.gesturesBound = '1';
+    let startX = 0;
+    let startY = 0;
+    let dragged = false;
+    const onDown = (e) => {
+        const t = e.touches?.[0];
+        if (!t) return;
+        startX = t.clientX;
+        startY = t.clientY;
+        dragged = false;
+    };
+    const onMove = (e) => {
+        const t = e.touches?.[0];
+        if (!t) return;
+        if (Math.abs(t.clientX - startX) > 8 || Math.abs(t.clientY - startY) > 8) dragged = true;
+    };
+    const onUp = () => {
+        if (!dragged) return;
+        dragged = false;
+        // 吞掉这次滑动带来的 click：延迟到本次事件循环之后再放行下一次真实点击
+        const swallow = (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+        };
+        row.addEventListener('click', swallow, { capture: true, once: true });
+        setTimeout(() => row.removeEventListener('click', swallow, { capture: true }), 350);
+    };
+    row.addEventListener('touchstart', onDown, { passive: true });
+    row.addEventListener('touchmove', onMove, { passive: true });
+    row.addEventListener('touchend', onUp, { passive: true });
+    row.addEventListener('touchcancel', onUp, { passive: true });
 }
 
 /* F12/6.9：复制当前作品的可分享链接（含 ?t=），失败时回退手动复制提示 */
@@ -3413,6 +3452,19 @@ let swipeState = null;
 const SWIPE_THRESHOLD = 80;       // px
 const SWIPE_VELOCITY = 0.4;       // px/ms
 
+/* 手势起点是否落在可横向滚动的容器里（如同类推荐横排）：
+   这种区域里左右滑属于容器自己的滚动，不能再被详情页的「上一部/下一部」手势抢走，
+   否则横滑推荐会直接跳到另一部作品。 */
+function isInsideHorizontalScroller(target, root) {
+    let el = target;
+    while (el && el !== root) {
+        const style = getComputedStyle(el);
+        if (style.overflowX === 'auto' || style.overflowX === 'scroll') return true;
+        el = el.parentElement;
+    }
+    return false;
+}
+
 function setupModalSwipe() {
     const panel = document.querySelector('.modal-panel');
     const overlay = document.getElementById('detail-modal');
@@ -3430,6 +3482,9 @@ function setupModalSwipe() {
         swipeState = {
             startX: t.clientX, startY: t.clientY, startTime: Date.now(),
             dy: 0, dx: 0, dragging: false, horizontal: false,
+            // 手势起点若在横向滚动容器（如同类推荐）里，左右滑归容器所有，
+            // 不再触发详情页的上一部/下一部，否则横滑推荐会直接跳到另一部作品。
+            inScroller: isInsideHorizontalScroller(e.target, panel),
             canPull: panel.scrollTop <= 0,
         };
     }, { passive: true });
@@ -3439,6 +3494,20 @@ function setupModalSwipe() {
         const dx = t.clientX - swipeState.startX;
         const dy = t.clientY - swipeState.startY;
         swipeState.dx = dx;
+        // 横向滚动容器（如同类推荐）内的手势：先判定方向，
+        // 横向交还浏览器做原生滚动（不再触发详情页的上一部/下一部），
+        // 纵向仍走下面的下滑关闭逻辑。
+        if (swipeState.inScroller) {
+            if (!swipeState.axis) {
+                if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+                    swipeState.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
+                }
+            }
+            if (swipeState.axis === 'x') {
+                swipeState.horizontal = true;
+                return;
+            }
+        }
         // 水平滑动意图优先：用于详情上一部/下一部，不参与下滑关闭
         if (!swipeState.horizontal && Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.2) {
             swipeState.horizontal = true;
@@ -3461,13 +3530,14 @@ function setupModalSwipe() {
     }, { passive: false });
     const endSwipe = () => {
         if (!swipeState) return;
-        const { dy, dx, dragging, horizontal, startTime } = swipeState;
+        const { dy, dx, dragging, horizontal, inScroller, startTime } = swipeState;
         const elapsed = Date.now() - startTime;
         const velocity = dy / Math.max(elapsed, 1);
         resetDragStyles();
         swipeState = null;
         if (horizontal) {
-            if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+            // 起点在横向滚动容器里：手势属于容器，不切换到另一部作品
+            if (!inScroller && Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.5) {
                 navigateDetail(dx < 0 ? 1 : -1);
             }
             return;
